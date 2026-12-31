@@ -1,0 +1,272 @@
+name: Publish to npm
+run-name: Release ${{ inputs.version }}${{ inputs.dry-run && ' - dry run' || '' }}
+
+# Releases @vaadin/observability-kit-client from its version branch: 3.1, 3.2,
+# 4.0 or 4.1. Observability Kit 5.0 and newer have no npm package. The Java
+# artifacts are released by TeamCity, which starts this workflow, waits for it
+# and then builds the Java part from the release commit pushed here.
+#
+# Authentication uses npm trusted publishing (OIDC), no npm token is needed:
+# https://docs.npmjs.com/trusted-publishers
+#
+# IMPORTANT constraints on this file:
+#   * npm's trusted publisher config is pinned to this exact filename
+#     (vaadin/observability-kit + npm-publish.yml). Renaming it breaks publishing.
+#   * The publish must stay inline here. npm validates the *calling* workflow,
+#     so moving it into a reusable workflow fails validation.
+#   * Must run on a GitHub-hosted runner; self-hosted runners are not
+#     supported by npm OIDC.
+#   * The file must exist on every branch that is released, and on main, as
+#     GitHub can't start it otherwise.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 4.1.4. Run from the matching branch, e.g. 4.1'
+        required: true
+        type: string
+      dry-run:
+        description: 'Build and validate only: no push, no publish'
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Release ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read # the push uses VAADIN_BOT_TOKEN instead
+      id-token: write # mint the OIDC token for npm trusted publishing
+    env:
+      PACKAGE: '@vaadin/observability-kit-client'
+      PACKAGE_DIR: ts/observability-kit-client
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry-run }}
+    steps:
+      - name: Check inputs
+        env:
+          HAS_BOT_TOKEN: ${{ secrets.VAADIN_BOT_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+(-(alpha|beta|rc)[0-9]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a valid version, use e.g. 4.1.4 or 4.2.0-beta1"
+            exit 1
+          fi
+          if [[ "$HAS_BOT_TOKEN" != 'true' ]]; then
+            if [[ "$DRY_RUN" != 'true' ]]; then
+              echo "::error::The VAADIN_BOT_TOKEN secret is not available to this repository"
+              exit 1
+            fi
+            echo "::warning::The VAADIN_BOT_TOKEN secret is not available, a release would fail"
+          fi
+
+      # The build runs code from many dependencies, so no credentials are kept
+      # here. Only the push step gets the vaadin-bot token.
+      - name: Check out vaadin/observability-kit
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check branch
+        run: |
+          set -euo pipefail
+          expected="$(cut -d. -f1,2 <<< "$VERSION")"
+          if [[ ! -f "$PACKAGE_DIR/package.json" ]]; then
+            echo "::error::$GITHUB_REF has no npm package. Observability Kit 5.0 and newer are released without npm, tick skip.npm.release in TeamCity"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/heads/$expected" ]]; then
+            if [[ "$DRY_RUN" != 'true' ]]; then
+              echo "::error::$VERSION must be released from the $expected branch, not $GITHUB_REF"
+              exit 1
+            fi
+            echo "::warning::Dry run on $GITHUB_REF, the release must be run from the $expected branch"
+          fi
+
+      # registry-url is deliberately NOT set: it writes an
+      # `_authToken=${NODE_AUTH_TOKEN}` line into .npmrc, and an empty token
+      # makes npm consider auth configured, skip the OIDC exchange, and fail
+      # with ENEEDAUTH. See actions/setup-node#1551.
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          # Lerna 6 crashes with Node 26
+          node-version: 22
+
+      # Trusted publishing requires npm >= 11.5.1.
+      - name: Set up npm
+        run: |
+          set -euo pipefail
+          npm install -g --ignore-scripts npm@11.21.3
+          echo "node $(node --version) / npm $(npm --version)"
+
+      # The newest stable version gets `latest`. A stable version of an older
+      # line gets latest-<major>, or e.g. latest-3.1 if that major has a newer
+      # version, so that a maintenance release never moves `latest` backwards.
+      # The same with `next` for alpha, beta and rc versions.
+      - name: Choose npm dist-tag
+        id: tag
+        run: |
+          set -euo pipefail
+          # Fails the release if the published versions can't be read
+          npm view "$PACKAGE" versions --json > "$RUNNER_TEMP/versions.json"
+          cat > "$RUNNER_TEMP/dist-tag.cjs" <<'SCRIPT'
+          const parse = (version) => {
+            const m = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)(\d+))?$/.exec(version);
+            // Sorts alpha < beta < rc < stable
+            return m && [+m[1], +m[2], +m[3], m[4] ? ['alpha', 'beta', 'rc'].indexOf(m[4]) : 3, +(m[5] || 0)];
+          };
+          const compare = (a, b) => a.map((n, i) => n - b[i]).find((d) => d !== 0) || 0;
+
+          const published = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+          if (!Array.isArray(published) || published.length === 0) {
+            throw new Error('No published versions found');
+          }
+          const current = parse(process.env.VERSION);
+          const [major, minor] = current;
+          const stable = current[3] === 3;
+          const newer = published
+            .map(parse)
+            .filter((v) => v && (!stable || v[3] === 3) && compare(v, current) > 0);
+          const suffix = newer.some((v) => v[0] === major) ? `-${major}.${minor}` : newer.length > 0 ? `-${major}` : '';
+          console.log(`${stable ? 'latest' : 'next'}${suffix}`);
+          SCRIPT
+          dist_tag="$(node "$RUNNER_TEMP/dist-tag.cjs" "$RUNNER_TEMP/versions.json")"
+          echo "npm dist-tag: $dist_tag"
+          echo "dist-tag=$dist_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the version is not released yet
+        if: ${{ !inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$(npm view "$PACKAGE@$VERSION" version 2>/dev/null || true)" ]]; then
+            echo "::error::$VERSION is already published"
+            exit 1
+          fi
+
+      - name: Set version
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          # Nothing to do if an earlier run already pushed the version
+          if [[ "$(jq -r .version "$PACKAGE_DIR/package.json")" != "$VERSION" ]]; then
+            npx lerna version "$VERSION" --force-publish --no-git-tag-version --no-push --yes
+          fi
+
+      - name: Build package
+        run: npm run build
+
+      - name: Create version commit and tag
+        run: |
+          set -euo pipefail
+          git config user.name 'Vaadin Bot'
+          git config user.email 'vaadin-bot@users.noreply.github.com'
+          git add --update
+          # Nothing to commit if an earlier run already pushed the version
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): npm version $VERSION"
+            # Fails if the tag already exists
+            git tag "$VERSION"
+          elif ! git merge-base --is-ancestor "refs/tags/$VERSION" HEAD; then
+            echo "::error::The version is already set to $VERSION, but this branch has no tag $VERSION"
+            exit 1
+          fi
+          git --no-pager log --oneline -3
+          git --no-pager show --stat --oneline HEAD
+
+      - name: Pack package
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/packages"
+          cp LICENSE "$PACKAGE_DIR/"
+          npm pack --ignore-scripts --workspace="$PACKAGE" --pack-destination "$RUNNER_TEMP/packages"
+          rm "$PACKAGE_DIR/LICENSE"
+
+      # Checked before the push, so that a bad package is never pushed.
+      - name: Verify package
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/packages/vaadin-observability-kit-client-$VERSION.tgz"
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir "$unpacked"
+          tar -xzf "$package" -C "$unpacked" --strip-components=1
+          for file in index.js index.d.ts LICENSE; do
+            if [[ ! -s "$unpacked/$file" ]]; then
+              echo "::error::The package has no $file"
+              exit 1
+            fi
+          done
+          # The build writes the version into the code
+          if ! grep -qF "$VERSION" "$unpacked/index.js"; then
+            echo "::error::index.js was not built for version $VERSION"
+            exit 1
+          fi
+          version="$(jq -r '.version' "$unpacked/package.json")"
+          if [[ "$version" != "$VERSION" ]]; then
+            echo "::error::The package has version '$version', expected '$VERSION'"
+            exit 1
+          fi
+          # npm rejects the provenance if the repository is a different one
+          url="$(jq -r '.repository.url // empty' "$unpacked/package.json")"
+          expected="git+https://github.com/$GITHUB_REPOSITORY.git"
+          if [[ "$url" != "$expected" ]]; then
+            echo "::error::The package has repository.url '$url', expected '$expected'"
+            exit 1
+          fi
+          # npm refuses a dry run of a version that is already published
+          if [[ -z "$(npm view "$PACKAGE@$VERSION" version 2>/dev/null || true)" ]]; then
+            npm publish "$package" --dry-run --access public --tag "$DIST_TAG"
+          fi
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status --short
+            echo "::error::The build changed files that are not committed"
+            exit 1
+          fi
+
+      # The version branches are protected, vaadin-bot is allowed to push to them.
+      - name: Push version commit and tag
+        if: ${{ !inputs.dry-run }}
+        env:
+          BOT_TOKEN: ${{ secrets.VAADIN_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          git -c credential.helper='!f() { echo username=x-access-token; echo "password=$BOT_TOKEN"; }; f' \
+            push --atomic origin "HEAD:$GITHUB_REF" "refs/tags/$VERSION"
+
+      # Publishes the verified package over OIDC. No .npmrc and no NPM_TOKEN
+      # here; any _authToken present at this point would break the exchange.
+      - name: Publish to npm
+        if: ${{ !inputs.dry-run }}
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
+        run: |
+          set -euo pipefail
+          if ! npm publish "$RUNNER_TEMP/packages/vaadin-observability-kit-client-$VERSION.tgz" --access public --provenance --tag "$DIST_TAG"; then
+            echo "::error::Publishing failed, but the version commit and tag are pushed. Check the trusted publisher on npmjs.com, then run this workflow again with the same inputs."
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
+        run: |
+          {
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`$VERSION\` |"
+            echo "| npm dist-tag | \`${DIST_TAG:-unknown}\` |"
+            echo "| Dry run | \`$DRY_RUN\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
