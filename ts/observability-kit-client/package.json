@@ -1,6 +1,6 @@
 {
   "name": "@vaadin/observability-kit-client",
-  "version": "4.1.3",
+  "version": "4.1.0-alpha0",
   "type": "module",
   "description": "Observability Kit frontend",
   "main": "index.js",
